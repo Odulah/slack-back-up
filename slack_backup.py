@@ -5,6 +5,9 @@ Slack Backup Tool - Export all channel messages and threads to a Word document.
 
 import os
 import sys
+import urllib.request
+import urllib.parse
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -18,13 +21,57 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 load_dotenv()
 
 
+def refresh_slack_token(refresh_token: str) -> Optional[str]:
+    """Exchange a rotation refresh token for a fresh access token."""
+    url = "https://slack.com/api/tooling.tokens.rotate"
+    data = urllib.parse.urlencode({"refresh_token": refresh_token}).encode()
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read())
+    except Exception as e:
+        print(f"  Token rotation request failed: {e}")
+        return None
+
+    if not result.get("ok"):
+        print(f"  Token rotation rejected: {result.get('error', 'unknown')}")
+        return None
+
+    new_token = result.get("token")
+    new_refresh = result.get("refresh_token")
+
+    if new_refresh:
+        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        if os.path.exists(env_path):
+            with open(env_path, "r") as f:
+                content = f.read()
+            content = content.replace(refresh_token, new_refresh)
+            with open(env_path, "w") as f:
+                f.write(content)
+
+    return new_token
+
+
 def get_slack_client() -> WebClient:
-    """Initialize Slack client with token from environment."""
+    """Initialize Slack client, refreshing token if needed."""
     token = os.getenv("SLACK_TOKEN")
+    refresh_token = os.getenv("SLACK_REFRESH_TOKEN")
+
     if not token:
         print("Error: SLACK_TOKEN not found in environment variables.")
-        print("Please create a .env file with your SLACK_TOKEN.")
         sys.exit(1)
+
+    if token.startswith("xoxe.") and refresh_token:
+        print("Rotating token...")
+        fresh_token = refresh_slack_token(refresh_token)
+        if fresh_token:
+            token = fresh_token
+            print("Token rotated successfully.")
+        else:
+            print("Proceeding with original token...")
+
     return WebClient(token=token)
 
 
@@ -219,8 +266,17 @@ def main():
     try:
         auth_result = client.auth_test()
         print(f"Connected as: {auth_result['user']} in workspace: {auth_result['team']}")
-    except SlackApiError as e:
-        print(f"Error connecting to Slack: {e.response['error']}")
+    except (SlackApiError, Exception) as e:
+        msg = str(e)
+        if "allowlist" in msg.lower():
+            print("\nACCESS BLOCKED: Your Slack workspace has IP restrictions enabled.")
+            print("This script must be run from your local machine (not a cloud server).")
+            print("\nTo run locally:")
+            print("  1. Copy this folder to your computer")
+            print("  2. pip install -r requirements.txt")
+            print("  3. python slack_backup.py")
+        else:
+            print(f"Error connecting to Slack: {e}")
         sys.exit(1)
 
     print("\nFetching channels...")
